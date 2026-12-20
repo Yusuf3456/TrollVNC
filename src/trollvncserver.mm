@@ -1873,6 +1873,48 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
 #pragma mark - Event Handlers
 
 NS_INLINE NSString *keysymToString(rfbKeySym ks) {
+    // Turkish Q layout mapping (physical US HID key positions for iOS Turkish Q)
+    switch ((unsigned long)ks) {
+    case 0x02bb: case 0x0100011f: // ğ
+    case 0x02ab: case 0x0100011e: // Ğ
+        return @"BRACKETOPEN";
+    case 0x00fc: case 0x00dc:     // ü, Ü
+        return @"BRACKETCLOSE";
+    case 0x02ba: case 0x0100015f: // ş
+    case 0x02aa: case 0x0100015e: // Ş
+        return @"SEMICOLON";
+    case 0x0069:                  // i
+    case 0x02a9: case 0x01000130: // İ
+        return @"QUOTE";
+    case 0x02b9: case 0x01000131: // ı
+    case 0x0049:                  // I
+        return @"i";
+    case 0x00f6: case 0x00d6:     // ö, Ö
+        return @",";
+    case 0x00e7: case 0x00c7:     // ç, Ç
+        return @"PERIOD";
+    case 0x002e: case 0x003a:     // ., :
+        return @"SLASH";
+    case 0x002c: case 0x003b:     // ,, ;
+        return @"BACKSLASH";
+    case 0x002a: case 0x003f:     // *, ?
+        return @"-";
+    case 0x002d: case 0x005f:     // -, _
+        return @"=";
+    case 0x0022: case 0x00e9:     // ", é
+        return @"ACCENT";
+    case 0x0027: return @"2";     // '
+    case 0x005e: return @"3";     // ^
+    case 0x002b: return @"4";     // +
+    case 0x0026: return @"6";     // &
+    case 0x002f: return @"7";     // /
+    case 0x0028: return @"8";     // (
+    case 0x0029: return @"9";     // )
+    case 0x003d: return @"0";     // =
+    default:
+        break;
+    }
+
     // Alphanumeric and basic ASCII
     if ((ks >= 0x20 && ks <= 0x7E) || ks == ' ') {
         unichar ch = (unichar)ks;
