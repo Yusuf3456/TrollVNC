@@ -2062,6 +2062,51 @@ static void kbdAddEvent(rfbBool down, rfbKeySym keySym, rfbClientPtr cl) {
     if (!keyStr)
         return;
 
+    static dispatch_source_t gRepeatTimer = nil;
+    static NSString *gRepeatKey = nil;
+
+    BOOL isRepeatable = (keySym == XK_BackSpace || keySym == XK_Delete ||
+                         keySym == XK_Left || keySym == XK_Right ||
+                         keySym == XK_Up || keySym == XK_Down);
+
+    if (isRepeatable) {
+        if (down) {
+            if (gRepeatKey && [gRepeatKey isEqualToString:keyStr]) {
+                return; // already repeating via timer
+            }
+            if (gRepeatTimer) {
+                dispatch_source_cancel(gRepeatTimer);
+                gRepeatTimer = nil;
+            }
+            gRepeatKey = keyStr;
+            [gen keyDown:keyStr];
+
+            NSString *capturedKey = keyStr;
+            dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                         dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+            dispatch_source_set_timer(t,
+                                      dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)),
+                                      (uint64_t)(55 * NSEC_PER_MSEC),
+                                      (uint64_t)(10 * NSEC_PER_MSEC));
+            dispatch_source_set_event_handler(t, ^{
+                STHIDEventGenerator *g = [STHIDEventGenerator sharedGenerator];
+                [g keyUp:capturedKey];
+                [g keyDown:capturedKey];
+            });
+            gRepeatTimer = t;
+            dispatch_resume(t);
+            return;
+        } else {
+            if (gRepeatTimer && gRepeatKey && [gRepeatKey isEqualToString:keyStr]) {
+                dispatch_source_cancel(gRepeatTimer);
+                gRepeatTimer = nil;
+                gRepeatKey = nil;
+            }
+            [gen keyUp:keyStr];
+            return;
+        }
+    }
+
     if (down)
         [gen keyDown:keyStr];
     else
@@ -2073,6 +2118,9 @@ static void kbdReleaseAllKeys(rfbClientPtr cl) {
     if (gViewOnly)
         return;
 
+    // Ensure any repeat key is released cleanly
+    kbdAddEvent(0, XK_BackSpace, cl);
+    kbdAddEvent(0, XK_Delete, cl);
     STHIDEventGenerator *gen = [STHIDEventGenerator sharedGenerator];
     [gen releaseEveryKeys];
 }
