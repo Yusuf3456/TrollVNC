@@ -1915,9 +1915,9 @@ NS_INLINE NSString *keysymToString(rfbKeySym ks) {
     case XK_Shift_R:
         return @"RIGHTSHIFT";
     case XK_Control_L:
-        return @"LEFTCONTROL";
+        return @"LEFTCOMMAND";
     case XK_Control_R:
-        return @"RIGHTCONTROL";
+        return @"RIGHTCOMMAND";
     // Modifier mapping depending on scheme
     case XK_Alt_L:
         return (gModMapScheme == 1) ? @"LEFTCOMMAND" : @"LEFTALT"; // Option or Command
