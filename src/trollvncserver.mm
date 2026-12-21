@@ -37,7 +37,13 @@
 #import <pthread.h>
 #import <rfb/keysym.h>
 #import <rfb/rfb.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
 #import <rfb/rfbregion.h>
+#ifdef __cplusplus
+}
+#endif
 #import <string>
 #import <sys/socket.h>
 #import <sys/sysctl.h>
