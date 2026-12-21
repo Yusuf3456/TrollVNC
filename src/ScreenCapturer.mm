@@ -23,6 +23,7 @@
 #import <UIKit/UIGeometry.h>
 #import <UIKit/UIImage.h>
 #import <UIKit/UIScreen.h>
+#import <atomic>
 #import <mach/mach.h>
 
 #import "Control.h"
@@ -46,8 +47,11 @@ void CARenderServerRenderDisplay(kern_return_t a, CFStringRef b, IOSurfaceRef su
 @implementation ScreenCapturer {
     NSDictionary *mRenderProperties;
     IOSurfaceRef mScreenSurface;
+    CVPixelBufferRef mPixelBuffer;
+    CMVideoFormatDescriptionRef mFormatDesc;
     CADisplayLink *mDisplayLink;
     void (^mFrameHandler)(CMSampleBufferRef sampleBuffer);
+    BOOL (^mShouldCaptureHandler)(void);
     NSInteger mMinFps;
     NSInteger mPreferredFps;
     NSInteger mMaxFps;
@@ -124,9 +128,14 @@ void CARenderServerRenderDisplay(kern_return_t a, CFStringRef b, IOSurfaceRef su
     TVLog(@"render properties %@", mRenderProperties);
 #endif
 
-    mScreenSurface = IOSurfaceCreate((__bridge CFDictionaryRef)mRenderProperties);
+    // Lazily allocate IOSurface + CVPixelBuffer + CMVideoFormatDescription on first capture
+    // so input-only clients (e.g. AirPlay Hybrid) pay zero IOSurface memory overhead.
+    mScreenSurface = NULL;
+    mPixelBuffer = NULL;
+    mFormatDesc = NULL;
     mDisplayLink = nil;
     mFrameHandler = NULL;
+    mShouldCaptureHandler = NULL;
     mMinFps = 0;
     mPreferredFps = 0;
     mMaxFps = 0;
@@ -134,6 +143,51 @@ void CARenderServerRenderDisplay(kern_return_t a, CFStringRef b, IOSurfaceRef su
     mInstFpsAlpha = 0.0;
 
     return self;
+}
+
+- (void)dealloc {
+    if (mDisplayLink) {
+        [mDisplayLink invalidate];
+        mDisplayLink = nil;
+    }
+    if (mFormatDesc) {
+        CFRelease(mFormatDesc);
+        mFormatDesc = NULL;
+    }
+    if (mPixelBuffer) {
+        CVPixelBufferRelease(mPixelBuffer);
+        mPixelBuffer = NULL;
+    }
+    if (mScreenSurface) {
+        CFRelease(mScreenSurface);
+        mScreenSurface = NULL;
+    }
+}
+
+- (BOOL)_ensureCaptureResourcesOnMainThread {
+    if (!mScreenSurface) {
+        mScreenSurface = IOSurfaceCreate((__bridge CFDictionaryRef)mRenderProperties);
+        if (!mScreenSurface) {
+            return NO;
+        }
+    }
+    if (!mPixelBuffer) {
+        NSDictionary *attrs = @{(NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}};
+        CVReturn cvret = CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, mScreenSurface,
+                                                          (__bridge CFDictionaryRef)attrs, &mPixelBuffer);
+        if (cvret != kCVReturnSuccess || !mPixelBuffer) {
+            mPixelBuffer = NULL;
+            return NO;
+        }
+    }
+    if (!mFormatDesc) {
+        OSStatus status = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, mPixelBuffer, &mFormatDesc);
+        if (status != noErr || !mFormatDesc) {
+            mFormatDesc = NULL;
+            return NO;
+        }
+    }
+    return YES;
 }
 
 #pragma mark - Testing
@@ -157,7 +211,7 @@ void CARenderServerRenderDisplay(kern_return_t a, CFStringRef b, IOSurfaceRef su
 
 #pragma mark - Rendering
 
-static CFIndex sDirtyFrameCount = 0;
+static std::atomic<CFIndex> sDirtyFrameCount(0);
 
 - (BOOL)renderDisplayToScreenSurface:(IOSurfaceRef)dstSurface {
 #if TARGET_OS_SIMULATOR
@@ -180,7 +234,7 @@ static CFIndex sDirtyFrameCount = 0;
     });
 
     CFIndex dirtyFrameCount = CARenderServerGetDirtyFrameCount(NULL);
-    if (dirtyFrameCount == sDirtyFrameCount) {
+    if (dirtyFrameCount == sDirtyFrameCount.load(std::memory_order_acquire)) {
         return NO; // No change
     }
 
@@ -188,7 +242,7 @@ static CFIndex sDirtyFrameCount = 0;
     CARenderServerRenderDisplay(0 /* Main Display */, CFSTR("LCD"), srcSurface, 0, 0);
     IOSurfaceAcceleratorTransferSurface(accelerator, srcSurface, dstSurface, NULL, NULL, NULL, NULL);
 
-    sDirtyFrameCount = dirtyFrameCount;
+    sDirtyFrameCount.store(dirtyFrameCount, std::memory_order_release);
     return YES;
 #endif
 }
@@ -259,42 +313,52 @@ static CFIndex sDirtyFrameCount = 0;
     return mRenderProperties;
 }
 
-- (void)startCaptureWithFrameHandler:(void (^)(CMSampleBufferRef _Nonnull))frameHandler {
-    // Store/replace handler
-    mFrameHandler = [frameHandler copy];
-
-    if (mDisplayLink) {
-        // Already running; nothing else to do
+- (void)_applyPreferredFrameRateOnMainThread {
+    if (!mDisplayLink)
         return;
-    }
-
-    // Create display link on main run loop
-    void (^startBlock)(void) = ^{
-        mDisplayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
 
 #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
-        if (@available(iOS 15, *)) {
-            if ([mDisplayLink respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
-                CAFrameRateRange range;
-                range.minimum = (mMinFps > 0) ? mMinFps : 0.0;
-                range.maximum = (mMaxFps > 0) ? mMaxFps : 0.0;
-                range.preferred = (mPreferredFps > 0) ? mPreferredFps : 0.0;
-                mDisplayLink.preferredFrameRateRange = range;
-            } else {
-                NSInteger setFps = (mMaxFps > 0) ? mMaxFps : mPreferredFps;
-                if ([mDisplayLink respondsToSelector:@selector(setPreferredFramesPerSecond:)])
-                    mDisplayLink.preferredFramesPerSecond = (int)setFps; // 0 uses native/system default
-            }
+    if (@available(iOS 15, *)) {
+        if ([mDisplayLink respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
+            CAFrameRateRange range;
+            range.minimum = (mMinFps > 0) ? mMinFps : 0.0;
+            range.maximum = (mMaxFps > 0) ? mMaxFps : 0.0;
+            range.preferred = (mPreferredFps > 0) ? mPreferredFps : 0.0;
+            mDisplayLink.preferredFrameRateRange = range;
         } else {
-#endif
-            // iOS 14 fallback: use preferredFramesPerSecond; choose max in the provided range
             NSInteger setFps = (mMaxFps > 0) ? mMaxFps : mPreferredFps;
             if ([mDisplayLink respondsToSelector:@selector(setPreferredFramesPerSecond:)])
                 mDisplayLink.preferredFramesPerSecond = (int)setFps; // 0 uses native/system default
-#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
         }
+    } else {
 #endif
+        // iOS 14 fallback: use preferredFramesPerSecond; choose max in the provided range
+        NSInteger setFps = (mMaxFps > 0) ? mMaxFps : mPreferredFps;
+        if ([mDisplayLink respondsToSelector:@selector(setPreferredFramesPerSecond:)])
+            mDisplayLink.preferredFramesPerSecond = (int)setFps; // 0 uses native/system default
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
+    }
+#endif
+}
 
+- (void)startCaptureWithFrameHandler:(void (^)(CMSampleBufferRef _Nonnull))frameHandler {
+    void (^handlerCopy)(CMSampleBufferRef) = [frameHandler copy];
+
+    // Serialize all display link & handler state mutations on the main thread
+    // to prevent duplicate CADisplayLink creation or start/stop races.
+    void (^startBlock)(void) = ^{
+        mFrameHandler = handlerCopy;
+
+        if (mDisplayLink) {
+            return;
+        }
+
+        if (![self _ensureCaptureResourcesOnMainThread]) {
+            return;
+        }
+
+        mDisplayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
+        [self _applyPreferredFrameRateOnMainThread];
         [mDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     };
 
@@ -322,52 +386,28 @@ static CFIndex sDirtyFrameCount = 0;
 }
 
 - (void)setPreferredFrameRateWithMin:(NSInteger)minFps preferred:(NSInteger)preferredFps max:(NSInteger)maxFps {
-    // Normalize: if preferred is 0, but max/min provided, pick a reasonable default
-    mMinFps = MAX(0, minFps);
-    mMaxFps = MAX(0, maxFps);
-    mPreferredFps = MAX(0, preferredFps);
+    void (^applyBlock)(void) = ^{
+        // Normalize: if preferred is 0, but max/min provided, pick a reasonable default
+        mMinFps = MAX(0, minFps);
+        mMaxFps = MAX(0, maxFps);
+        mPreferredFps = MAX(0, preferredFps);
 
-    if (mPreferredFps == 0) {
-        if (mMaxFps > 0)
-            mPreferredFps = mMaxFps;
-        else if (mMinFps > 0)
-            mPreferredFps = mMinFps;
-        else
-            mPreferredFps = 0;
-    }
+        if (mPreferredFps == 0) {
+            if (mMaxFps > 0)
+                mPreferredFps = mMaxFps;
+            else if (mMinFps > 0)
+                mPreferredFps = mMinFps;
+            else
+                mPreferredFps = 0;
+        }
 
-    // If display link is already running, update it on main thread
-    if (mDisplayLink) {
-        void (^applyBlock)(void) = ^{
-#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
-            if (@available(iOS 15, *)) {
-                if ([mDisplayLink respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
-                    CAFrameRateRange range;
-                    range.minimum = (mMinFps > 0) ? mMinFps : 0.0;
-                    range.maximum = (mMaxFps > 0) ? mMaxFps : 0.0;
-                    range.preferred = (mPreferredFps > 0) ? mPreferredFps : 0.0;
-                    mDisplayLink.preferredFrameRateRange = range;
-                } else {
-                    NSInteger setFps = (mMaxFps > 0) ? mMaxFps : mPreferredFps;
-                    if ([mDisplayLink respondsToSelector:@selector(setPreferredFramesPerSecond:)])
-                        mDisplayLink.preferredFramesPerSecond = (int)setFps; // 0 means system default
-                }
-            } else {
-#endif
-                // iOS 14 path: only preferredFramesPerSecond is available, use max/preferred
-                NSInteger setFps = (mMaxFps > 0) ? mMaxFps : mPreferredFps;
-                if ([mDisplayLink respondsToSelector:@selector(setPreferredFramesPerSecond:)])
-                    mDisplayLink.preferredFramesPerSecond = (int)setFps; // 0 means system default
-#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
-            }
-#endif
-        };
+        [self _applyPreferredFrameRateOnMainThread];
+    };
 
-        if ([NSThread isMainThread])
-            applyBlock();
-        else
-            dispatch_async(dispatch_get_main_queue(), applyBlock);
-    }
+    if ([NSThread isMainThread])
+        applyBlock();
+    else
+        dispatch_async(dispatch_get_main_queue(), applyBlock);
 }
 
 - (void)setStatsLogWindowSeconds:(NSTimeInterval)seconds {
@@ -383,58 +423,58 @@ static CFIndex sDirtyFrameCount = 0;
 }
 
 - (void)forceNextFrameUpdate {
-    sDirtyFrameCount = 0; // Force next frame to be treated as dirty
+    sDirtyFrameCount.store(0, std::memory_order_release); // Force next frame to be treated as dirty
+}
+
+- (void)setShouldCaptureHandler:(nullable BOOL (^)(void))shouldCaptureHandler {
+    BOOL (^handlerCopy)(void) = [shouldCaptureHandler copy];
+    void (^applyBlock)(void) = ^{
+        mShouldCaptureHandler = handlerCopy;
+    };
+    if ([NSThread isMainThread]) {
+        applyBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), applyBlock);
+    }
 }
 
 #pragma mark - Private Methods
 
 - (void)onDisplayLink:(CADisplayLink *)link {
-    if (!mFrameHandler)
-        return;
+    @autoreleasepool {
+        if (!mFrameHandler)
+            return;
 
-    // Update the screen contents into our IOSurface
-    BOOL displayChanged = [self updateDisplay:link];
-    if (!displayChanged) {
-        return; // No change, nothing to do
+        if (mShouldCaptureHandler && !mShouldCaptureHandler()) {
+            return;
+        }
+
+        if (![self _ensureCaptureResourcesOnMainThread]) {
+            return;
+        }
+
+        // Update the screen contents into our IOSurface
+        BOOL displayChanged = [self updateDisplay:link];
+        if (!displayChanged) {
+            return; // No change, nothing to do
+        }
+
+        // Build timing from CADisplayLink using cached CVPixelBuffer + CMVideoFormatDescription
+        int32_t timescale = 1000000000; // 1 ns
+        CMSampleTimingInfo timing;
+        timing.duration = CMTimeMakeWithSeconds(link.duration, timescale);
+        timing.presentationTimeStamp = CMTimeMakeWithSeconds(link.timestamp, timescale);
+        timing.decodeTimeStamp = kCMTimeInvalid;
+
+        CMSampleBufferRef sampleBuffer = NULL;
+        OSStatus status = CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, mPixelBuffer, true, NULL, NULL,
+                                                             mFormatDesc, &timing, &sampleBuffer);
+
+        if (status == noErr && sampleBuffer) {
+            mFrameHandler(sampleBuffer);
+            CFRelease(sampleBuffer);
+        }
     }
-
-    // Wrap IOSurface in a CVPixelBuffer (zero-copy)
-    CVPixelBufferRef pixelBuffer = NULL;
-    NSDictionary *attrs = @{(NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}};
-    CVReturn cvret = CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, mScreenSurface,
-                                                      (__bridge CFDictionaryRef)attrs, &pixelBuffer);
-    if (cvret != kCVReturnSuccess || !pixelBuffer) {
-        return;
-    }
-
-    // Create format description from the pixel buffer
-    CMVideoFormatDescriptionRef formatDesc = NULL;
-    OSStatus status = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pixelBuffer, &formatDesc);
-    if (status != noErr || !formatDesc) {
-        CVPixelBufferRelease(pixelBuffer);
-        return;
-    }
-
-    // Build timing from CADisplayLink
-    int32_t timescale = 1000000000; // 1 ns
-    CMSampleTimingInfo timing;
-    timing.duration = CMTimeMakeWithSeconds(link.duration, timescale);
-    timing.presentationTimeStamp = CMTimeMakeWithSeconds(link.timestamp, timescale);
-    timing.decodeTimeStamp = kCMTimeInvalid;
-
-    CMSampleBufferRef sampleBuffer = NULL;
-    status = CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, pixelBuffer, true, NULL, NULL, formatDesc, &timing,
-                                                &sampleBuffer);
-
-    if (status == noErr && sampleBuffer) {
-        mFrameHandler(sampleBuffer);
-        CFRelease(sampleBuffer);
-    }
-
-    if (formatDesc)
-        CFRelease(formatDesc);
-    if (pixelBuffer)
-        CVPixelBufferRelease(pixelBuffer);
 }
 
 @end

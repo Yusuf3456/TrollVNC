@@ -33,9 +33,11 @@
 #import <mach-o/dyld.h>
 #import <netinet/in.h>
 #import <netinet/tcp.h>
+#import <os/lock.h>
 #import <pthread.h>
 #import <rfb/keysym.h>
 #import <rfb/rfb.h>
+#import <rfb/rfbregion.h>
 #import <string>
 #import <sys/socket.h>
 #import <sys/sysctl.h>
@@ -1433,10 +1435,53 @@ static int setDesktopSizeHook(int width, int height, int numScreens, rfbExtDeskt
 static const int cNoScalePadThresholdPx = 8;
 
 static std::atomic<int> gRotationQuad(0); // 0=0°, 1=90°, 2=180°, 3=270° (clockwise)
-static void *gRotateScratch = NULL;       // rotation scratch (for 90°/270°)
+static void *gRotateScratch = NULL;       // rotation scratch (for 90°/270° or scaled rotate)
 static size_t gRotateScratchSize = 0;     // bytes
 static void *gScaleTemp = NULL;           // vImage scale temp buffer
 static size_t gScaleTempSize = 0;         // bytes
+static BOOL gForceFullDirty = YES;        // force full-frame publish on first frame / resize / resume
+
+// Snapshot-based blocking lock helpers: keep exact client set + refcounts across lock/unlock
+// so concurrent connect/disconnect can never mismatch mutex lock/unlock or UAF buffers.
+NS_INLINE void tvLockClientsSnapshot(std::vector<rfbClientPtr> &locked) {
+    locked.clear();
+    if (!gScreen)
+        return;
+    rfbClientIteratorPtr it = rfbGetClientIterator(gScreen);
+    rfbClientPtr cl;
+    while ((cl = rfbClientIteratorNext(it))) {
+        rfbIncrClientRef(cl);
+        locked.push_back(cl);
+    }
+    rfbReleaseClientIterator(it);
+    for (rfbClientPtr c : locked) {
+        pthread_mutex_lock(&c->sendMutex);
+    }
+}
+
+NS_INLINE void tvUnlockClientsSnapshot(std::vector<rfbClientPtr> &locked) {
+    for (auto it = locked.rbegin(); it != locked.rend(); ++it) {
+        rfbClientPtr c = *it;
+        pthread_mutex_unlock(&c->sendMutex);
+        rfbDecrClientRef(c);
+    }
+    locked.clear();
+}
+
+// Release temporary rotation/scale buffers safely on main thread when video capture stops.
+NS_INLINE void tvReleaseCaptureScratchBuffersOnMainThread(void) {
+    if (gRotateScratch) {
+        free(gRotateScratch);
+        gRotateScratch = NULL;
+        gRotateScratchSize = 0;
+    }
+    if (gScaleTemp) {
+        free(gScaleTemp);
+        gScaleTemp = NULL;
+        gScaleTempSize = 0;
+    }
+    gForceFullDirty = YES;
+}
 
 // Align width up to a multiple of 4 (helps encoders/clients). Preserve aspect by adjusting height.
 NS_INLINE void alignDimensions(int rawW, int rawH, int *alignedW, int *alignedH) {
@@ -1480,14 +1525,25 @@ NS_INLINE void maybeResizeFramebufferForRotation(int rotQ) {
     void *newFront = calloc(1, newFBSize);
     void *newBack = calloc(1, newFBSize);
     if (!newFront || !newBack) {
+        free(newFront);
+        free(newBack);
         TVPrintError("Failed to allocate required frame buffers");
         exit(EXIT_FAILURE);
     }
 
-    // Swap buffers into screen & notify clients
+    void *oldFront = gFrontBuffer;
+    void *oldBack = gBackBuffer;
+
+    // Swap buffers under client sendMutex locks so no client encoder reads freed oldFront
+    std::vector<rfbClientPtr> lockedClients;
+    tvLockClientsSnapshot(lockedClients);
+
     gWidth = outW;
     gHeight = outH;
     gFBSize = newFBSize;
+    gFrontBuffer = newFront;
+    gBackBuffer = newBack;
+    gForceFullDirty = YES;
 
     if (gScreen) {
         // Update server with new framebuffer
@@ -1498,19 +1554,16 @@ NS_INLINE void maybeResizeFramebufferForRotation(int rotQ) {
         gScreen->serverFormat.greenShift = bps * 1; // 8
         gScreen->serverFormat.blueShift = 0;        // 0
         gScreen->paddedWidthInBytes = gWidth * gBytesPerPixel;
+        gScreen->frameBuffer = (char *)gFrontBuffer;
     }
 
-    // Free old buffers and store new pointers
-    if (gFrontBuffer)
-        free(gFrontBuffer);
-    if (gBackBuffer)
-        free(gBackBuffer);
-    gFrontBuffer = newFront;
-    gBackBuffer = newBack;
+    tvUnlockClientsSnapshot(lockedClients);
 
-    // Keep gScreen->frameBuffer in sync (rfbNewFramebuffer already did, but ensure local)
-    if (gScreen)
-        gScreen->frameBuffer = (char *)gFrontBuffer;
+    // Free old buffers only after all client send threads have finished with them
+    if (oldFront)
+        free(oldFront);
+    if (oldBack)
+        free(oldBack);
 
     TVLog(@"Resize: framebuffer changed to %dx%d (rotQ=%d, scale=%.3f)", gWidth, gHeight, rotQ, gScale);
 }
@@ -1523,7 +1576,6 @@ NS_INLINE int ensureRotateScratch(size_t w, size_t h) {
     if (gRotateScratchSize >= need && gRotateScratch)
         return 0;
     void *nbuf = realloc(gRotateScratch, need);
-    memset(nbuf, 0, need);
     if (!nbuf)
         return -1;
     gRotateScratch = nbuf;
@@ -1549,7 +1601,6 @@ NS_INLINE int ensureScaleTemp(size_t srcW, size_t srcH, size_t dstW, size_t dstH
     if (gScaleTempSize >= nbytes && gScaleTemp)
         return 0;
     void *nbuf = realloc(gScaleTemp, nbytes);
-    memset(nbuf, 0, nbytes);
     if (!nbuf)
         return -1;
     gScaleTemp = nbuf;
@@ -1560,7 +1611,11 @@ NS_INLINE int ensureScaleTemp(size_t srcW, size_t srcH, size_t dstW, size_t dstH
 // Row-by-row copy to convert a possibly-strided captured buffer into a tightly packed VNC buffer.
 NS_INLINE void copyWithStrideTight(uint8_t *dstTight, const uint8_t *src, int width, int height,
                                    size_t srcBytesPerRow) {
-    size_t dstBPR = (size_t)width * gBytesPerPixel;
+    size_t dstBPR = (size_t)width * (size_t)gBytesPerPixel;
+    if (srcBytesPerRow == dstBPR) {
+        memcpy(dstTight, src, dstBPR * (size_t)height);
+        return;
+    }
     for (int y = 0; y < height; ++y) {
         memcpy(dstTight + (size_t)y * dstBPR, src + (size_t)y * srcBytesPerRow, dstBPR);
     }
@@ -1612,23 +1667,91 @@ NS_INLINE void swapBuffers(void) {
     gScreen->frameBuffer = (char *)gFrontBuffer;
 }
 
-// Blocking lock helpers (original behavior): lock all clients, then unlock all.
-NS_INLINE void lockAllClientsBlocking(void) {
-    rfbClientIteratorPtr it = rfbGetClientIterator(gScreen);
-    rfbClientPtr cl;
-    while ((cl = rfbClientIteratorNext(it))) {
-        pthread_mutex_lock(&cl->sendMutex);
+// Lossless pixel-exact dirty bounding box between gFrontBuffer (previous published frame)
+// and gBackBuffer (newly captured frame). Returns NO if the two frames are 100% identical.
+// Half-open rect [outX1, outX2) x [outY1, outY2) is guaranteed to enclose every differing pixel.
+NS_INLINE BOOL tvComputeExactDirtyRect(int *outX1, int *outY1, int *outX2, int *outY2) {
+    if (gForceFullDirty || !gFrontBuffer || !gBackBuffer || gWidth <= 0 || gHeight <= 0) {
+        *outX1 = 0;
+        *outY1 = 0;
+        *outX2 = gWidth;
+        *outY2 = gHeight;
+        return YES;
     }
-    rfbReleaseClientIterator(it);
+
+    const uint32_t *frontPx = (const uint32_t *)gFrontBuffer;
+    const uint32_t *backPx = (const uint32_t *)gBackBuffer;
+    const size_t w = (size_t)gWidth;
+    const size_t rowBytes = w * (size_t)gBytesPerPixel;
+
+    int minY = 0;
+    while (minY < gHeight && memcmp(frontPx + (size_t)minY * w, backPx + (size_t)minY * w, rowBytes) == 0) {
+        minY++;
+    }
+    if (minY >= gHeight) {
+        return NO; // Pixel-identical frame; skip lock/swap/encode
+    }
+
+    int maxY = gHeight - 1;
+    while (maxY > minY && memcmp(frontPx + (size_t)maxY * w, backPx + (size_t)maxY * w, rowBytes) == 0) {
+        maxY--;
+    }
+
+    int minX = gWidth;
+    int maxX = 0;
+    for (int y = minY; y <= maxY; ++y) {
+        const uint32_t *fRow = frontPx + (size_t)y * w;
+        const uint32_t *bRow = backPx + (size_t)y * w;
+        if (minX > 0) {
+            int x = 0;
+            while (x < minX && fRow[x] == bRow[x]) {
+                x++;
+            }
+            if (x < minX) {
+                minX = x;
+            }
+        }
+        if (maxX < gWidth) {
+            int x = gWidth;
+            while (x > maxX && fRow[x - 1] == bRow[x - 1]) {
+                x--;
+            }
+            if (x > maxX) {
+                maxX = x;
+            }
+        }
+        if (minX == 0 && maxX == gWidth) {
+            break;
+        }
+    }
+
+    if (minX >= maxX) {
+        minX = 0;
+        maxX = gWidth;
+    } else {
+        // Align horizontal bounds outward to 4-pixel boundaries for encoder/SIMD efficiency
+        minX = minX & ~3;
+        maxX = MIN(gWidth, (maxX + 3) & ~3);
+    }
+
+    *outX1 = minX;
+    *outY1 = minY;
+    *outX2 = maxX;
+    *outY2 = maxY + 1;
+    return YES;
 }
 
-NS_INLINE void unlockAllClientsBlocking(void) {
-    rfbClientIteratorPtr it = rfbGetClientIterator(gScreen);
-    rfbClientPtr cl;
-    while ((cl = rfbClientIteratorNext(it))) {
-        pthread_mutex_unlock(&cl->sendMutex);
+NS_INLINE uint8_t tvRotateConstForQuad(int rotQ) {
+    switch (rotQ) {
+    case 1:
+        return kRotate90DegreesClockwise;
+    case 2:
+        return kRotate180DegreesClockwise;
+    case 3:
+        return kRotate270DegreesClockwise;
+    default:
+        return kRotate0DegreesClockwise;
     }
-    rfbReleaseClientIterator(it);
 }
 
 static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
@@ -1693,132 +1816,161 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
     }
 
     // Copy/Rotate/Scale into back buffer. ScreenCapturer is always portrait-oriented.
-    // We rotate by UI orientation then scale to server size.
-    bool needsRotate = (rotQ != 0);
+    // Fast paths avoid unnecessary intermediate full-size buffers and copies on A10.
+    const bool needsRotate = (rotQ != 0);
+    const size_t rotW = (rotQ % 2 == 0) ? width : height;
+    const size_t rotH = (rotQ % 2 == 0) ? height : width;
+    const vImage_Flags scaleFlags = kvImageNoFlags; // Fast NEON resampling (avoids heavy Lanczos5 on A10)
 
     vImage_Buffer srcBuf = {
         .data = base, .height = (vImagePixelCount)height, .width = (vImagePixelCount)width, .rowBytes = srcBPR};
-
-    vImage_Buffer stage = srcBuf; // after rotation
-    vImage_Buffer rotBuf = {0};
+    vImage_Buffer dstBuf = {.data = gBackBuffer,
+                            .height = (vImagePixelCount)gHeight,
+                            .width = (vImagePixelCount)gWidth,
+                            .rowBytes = (size_t)gWidth * (size_t)gBytesPerPixel};
 
 #if DEBUG
     CFTimeInterval __tv_msRotate = 0.0;
     CFTimeInterval __tv_msScaleOrCopy = 0.0;
 #endif
 
-    if (needsRotate) {
+    const int dW = gWidth - (int)rotW;
+    const int dH = gHeight - (int)rotH;
+    const bool exactNativeSize = (rotW == (size_t)gWidth && rotH == (size_t)gHeight && gScale == 1.0);
+    const bool smallDiffPadCrop = (cNoScalePadThresholdPx > 0 &&
+                                   dW <= cNoScalePadThresholdPx && dW >= -cNoScalePadThresholdPx &&
+                                   dH <= cNoScalePadThresholdPx && dH >= -cNoScalePadThresholdPx);
 
+    if (needsRotate && exactNativeSize) {
+        // Zero-copy fast path: rotate directly from captured IOSurface into gBackBuffer
+        // (eliminates 8.3 MB gRotateScratch and redundant 8.3 MB memcpy on landscape frames).
 #if DEBUG
         CFAbsoluteTime __tv_tRot0 = CFAbsoluteTimeGetCurrent();
 #endif
-
-        size_t rotW = (rotQ % 2 == 0) ? (size_t)width : (size_t)height;
-        size_t rotH = (rotQ % 2 == 0) ? (size_t)height : (size_t)width;
-        if (ensureRotateScratch(rotW, rotH) != 0) {
-            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-            return;
-        }
-
-        rotBuf.data = gRotateScratch;
-        rotBuf.width = (vImagePixelCount)rotW;
-        rotBuf.height = (vImagePixelCount)rotH;
-        rotBuf.rowBytes = rotW * (size_t)gBytesPerPixel;
-
-        uint8_t rotConst = kRotate0DegreesClockwise;
-        switch (rotQ) {
-        case 1:
-            rotConst = kRotate90DegreesClockwise;
-            break;
-        case 2:
-            rotConst = kRotate180DegreesClockwise;
-            break;
-        case 3:
-            rotConst = kRotate270DegreesClockwise;
-            break;
-        default:
-            rotConst = kRotate0DegreesClockwise;
-            break;
-        }
-
         uint8_t bg[4] = {0, 0, 0, 0};
-        vImage_Error rerr = vImageRotate90_ARGB8888(&srcBuf, &rotBuf, rotConst, bg, kvImageNoFlags);
+        vImage_Error rerr = vImageRotate90_ARGB8888(&srcBuf, &dstBuf, tvRotateConstForQuad(rotQ), bg, kvImageNoFlags);
         if (rerr != kvImageNoError) {
             static BOOL sLoggedRotErrOnce = NO;
             if (!sLoggedRotErrOnce) {
                 sLoggedRotErrOnce = YES;
-                TVLog(@"vImageRotate90_ARGB8888 failed: %ld", (long)rerr);
+                TVLog(@"vImageRotate90_ARGB8888 (direct) failed: %ld", (long)rerr);
             }
-
+            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+            return;
+        }
+#if DEBUG
+        CFAbsoluteTime __tv_tRot1 = CFAbsoluteTimeGetCurrent();
+        __tv_msRotate = (__tv_tRot1 - __tv_tRot0) * 1000.0;
+        TVLogVerbose(@"direct rotate %d*90 took %.3f ms (dst=%dx%d)", rotQ, __tv_msRotate, gWidth, gHeight);
+#endif
+    } else if (needsRotate && !smallDiffPadCrop) {
+        // Scale-then-rotate fast path: downscale first into a smaller scratch buffer, then rotate
+        // directly into gBackBuffer (cuts rotation memory & CPU by gScale^2, e.g. 4x at 0.5x scale).
+        size_t preRotW = (rotQ % 2 == 0) ? (size_t)gWidth : (size_t)gHeight;
+        size_t preRotH = (rotQ % 2 == 0) ? (size_t)gHeight : (size_t)gWidth;
+        if (ensureRotateScratch(preRotW, preRotH) != 0 ||
+            ensureScaleTemp(width, height, preRotW, preRotH, scaleFlags) != 0) {
             CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
             return;
         }
 
-        stage = rotBuf;
-
+        vImage_Buffer scaledBuf = {.data = gRotateScratch,
+                                   .height = (vImagePixelCount)preRotH,
+                                   .width = (vImagePixelCount)preRotW,
+                                   .rowBytes = preRotW * (size_t)gBytesPerPixel};
+#if DEBUG
+        CFAbsoluteTime __tv_tScale0 = CFAbsoluteTimeGetCurrent();
+#endif
+        vImage_Error serr = vImageScale_ARGB8888(&srcBuf, &scaledBuf, gScaleTemp, scaleFlags);
+        if (serr != kvImageNoError) {
+            static BOOL sLoggedVImageErrOnce = NO;
+            if (!sLoggedVImageErrOnce) {
+                sLoggedVImageErrOnce = YES;
+                TVLog(@"vImageScale_ARGB8888 (pre-rotate) failed: %ld", (long)serr);
+            }
+            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+            return;
+        }
+#if DEBUG
+        CFAbsoluteTime __tv_tScale1 = CFAbsoluteTimeGetCurrent();
+        __tv_msScaleOrCopy = (__tv_tScale1 - __tv_tScale0) * 1000.0;
+        CFAbsoluteTime __tv_tRot0 = __tv_tScale1;
+#endif
+        uint8_t bg[4] = {0, 0, 0, 0};
+        vImage_Error rerr = vImageRotate90_ARGB8888(&scaledBuf, &dstBuf, tvRotateConstForQuad(rotQ), bg, kvImageNoFlags);
+        if (rerr != kvImageNoError) {
+            static BOOL sLoggedRotErrOnce = NO;
+            if (!sLoggedRotErrOnce) {
+                sLoggedRotErrOnce = YES;
+                TVLog(@"vImageRotate90_ARGB8888 (post-scale) failed: %ld", (long)rerr);
+            }
+            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+            return;
+        }
 #if DEBUG
         CFAbsoluteTime __tv_tRot1 = CFAbsoluteTimeGetCurrent();
         __tv_msRotate = (__tv_tRot1 - __tv_tRot0) * 1000.0;
-        TVLogVerbose(@"rotate %d*90 took %.3f ms (rotW=%zu, rotH=%zu)", rotQ, __tv_msRotate, (size_t)rotBuf.width,
-                     (size_t)rotBuf.height);
 #endif
-    }
-
-    // Scale stage to back buffer (tightly packed)
-    vImage_Buffer dstBuf = {.data = gBackBuffer,
-                            .height = (vImagePixelCount)gHeight,
-                            .width = (vImagePixelCount)gWidth,
-                            .rowBytes = (size_t)gWidth * (size_t)gBytesPerPixel};
-    if (stage.width == dstBuf.width && stage.height == dstBuf.height && gScale == 1.0) {
-
-#if DEBUG
-        CFAbsoluteTime __tv_tCopy0 = CFAbsoluteTimeGetCurrent();
-#endif
-
-        copyWithStrideTight((uint8_t *)dstBuf.data, (const uint8_t *)stage.data, gWidth, gHeight, stage.rowBytes);
-
-#if DEBUG
-        CFAbsoluteTime __tv_tCopy1 = CFAbsoluteTimeGetCurrent();
-        __tv_msScaleOrCopy = (__tv_tCopy1 - __tv_tCopy0) * 1000.0;
-        TVLogVerbose(@"copy stage->back (tight) took %.3f ms", __tv_msScaleOrCopy);
-#endif
-
     } else {
-
-        // Small-diff pad/crop fast path to avoid vImageScale when sizes are close
-        int dW = (int)dstBuf.width - (int)stage.width;
-        int dH = (int)dstBuf.height - (int)stage.height;
-        if (cNoScalePadThresholdPx > 0 && dW <= cNoScalePadThresholdPx && dW >= -cNoScalePadThresholdPx &&
-            dH <= cNoScalePadThresholdPx && dH >= -cNoScalePadThresholdPx) {
-
+        vImage_Buffer stage = srcBuf;
+        if (needsRotate) {
 #if DEBUG
-            CFAbsoluteTime __tv_tPad0 = CFAbsoluteTimeGetCurrent();
+            CFAbsoluteTime __tv_tRot0 = CFAbsoluteTimeGetCurrent();
 #endif
-
-            copyPadOrCropToTight((uint8_t *)dstBuf.data, (int)dstBuf.width, (int)dstBuf.height,
-                                 (const uint8_t *)stage.data, (int)stage.width, (int)stage.height, stage.rowBytes);
-
-#if DEBUG
-            CFAbsoluteTime __tv_tPad1 = CFAbsoluteTimeGetCurrent();
-            __tv_msScaleOrCopy = (__tv_tPad1 - __tv_tPad0) * 1000.0;
-            TVLogVerbose(@"pad/crop copy stage->back took %.3f ms (stage=%zux%zu -> dst=%dx%d, thr=%d)",
-                         __tv_msScaleOrCopy, (size_t)stage.width, (size_t)stage.height, gWidth, gHeight,
-                         cNoScalePadThresholdPx);
-#endif
-
-        } else {
-
-#if DEBUG
-            CFAbsoluteTime __tv_tScale0 = CFAbsoluteTimeGetCurrent();
-#endif
-
-            if (ensureScaleTemp(stage.width, stage.height, dstBuf.width, dstBuf.height, kvImageHighQualityResampling) !=
-                0) {
+            if (ensureRotateScratch(rotW, rotH) != 0) {
                 CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
                 return;
             }
+            vImage_Buffer rotBuf = {.data = gRotateScratch,
+                                    .height = (vImagePixelCount)rotH,
+                                    .width = (vImagePixelCount)rotW,
+                                    .rowBytes = rotW * (size_t)gBytesPerPixel};
+            uint8_t bg[4] = {0, 0, 0, 0};
+            vImage_Error rerr = vImageRotate90_ARGB8888(&srcBuf, &rotBuf, tvRotateConstForQuad(rotQ), bg, kvImageNoFlags);
+            if (rerr != kvImageNoError) {
+                static BOOL sLoggedRotErrOnce = NO;
+                if (!sLoggedRotErrOnce) {
+                    sLoggedRotErrOnce = YES;
+                    TVLog(@"vImageRotate90_ARGB8888 failed: %ld", (long)rerr);
+                }
+                CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                return;
+            }
+            stage = rotBuf;
+#if DEBUG
+            CFAbsoluteTime __tv_tRot1 = CFAbsoluteTimeGetCurrent();
+            __tv_msRotate = (__tv_tRot1 - __tv_tRot0) * 1000.0;
+#endif
+        }
 
-            vImage_Error err = vImageScale_ARGB8888(&stage, &dstBuf, gScaleTemp, kvImageHighQualityResampling);
+        if (exactNativeSize) {
+#if DEBUG
+            CFAbsoluteTime __tv_tCopy0 = CFAbsoluteTimeGetCurrent();
+#endif
+            copyWithStrideTight((uint8_t *)dstBuf.data, (const uint8_t *)stage.data, gWidth, gHeight, stage.rowBytes);
+#if DEBUG
+            CFAbsoluteTime __tv_tCopy1 = CFAbsoluteTimeGetCurrent();
+            __tv_msScaleOrCopy = (__tv_tCopy1 - __tv_tCopy0) * 1000.0;
+#endif
+        } else if (smallDiffPadCrop) {
+#if DEBUG
+            CFAbsoluteTime __tv_tPad0 = CFAbsoluteTimeGetCurrent();
+#endif
+            copyPadOrCropToTight((uint8_t *)dstBuf.data, (int)dstBuf.width, (int)dstBuf.height,
+                                 (const uint8_t *)stage.data, (int)stage.width, (int)stage.height, stage.rowBytes);
+#if DEBUG
+            CFAbsoluteTime __tv_tPad1 = CFAbsoluteTimeGetCurrent();
+            __tv_msScaleOrCopy = (__tv_tPad1 - __tv_tPad0) * 1000.0;
+#endif
+        } else {
+#if DEBUG
+            CFAbsoluteTime __tv_tScale0 = CFAbsoluteTimeGetCurrent();
+#endif
+            if (ensureScaleTemp(stage.width, stage.height, dstBuf.width, dstBuf.height, scaleFlags) != 0) {
+                CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                return;
+            }
+            vImage_Error err = vImageScale_ARGB8888(&stage, &dstBuf, gScaleTemp, scaleFlags);
             if (err != kvImageNoError) {
                 static BOOL sLoggedVImageErrOnce = NO;
                 if (!sLoggedVImageErrOnce) {
@@ -1828,12 +1980,9 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
                 CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
                 return;
             }
-
 #if DEBUG
             CFAbsoluteTime __tv_tScale1 = CFAbsoluteTimeGetCurrent();
             __tv_msScaleOrCopy = (__tv_tScale1 - __tv_tScale0) * 1000.0;
-            TVLogVerbose(@"scale stage->back took %.3f ms (stage=%zux%zu -> dst=%dx%d)", __tv_msScaleOrCopy,
-                         (size_t)stage.width, (size_t)stage.height, gWidth, gHeight);
 #endif
         }
     }
@@ -1850,23 +1999,30 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
     TVLogVerbose(@"unlock pixel buffer took %.3f ms", __tv_msUnlock);
 #endif
 
-    // Publish every captured change. LibVNCServer coalesces pending client regions;
-    // there is no frame queue to bound, and dropping here can lose the final change.
+    // Compute exact pixel-diff bounding box before acquiring client sendMutex locks.
+    // Skips 100% identical frames and tightens dirty rect for typing/cursor/partial UI updates.
+    int dirtyX1 = 0, dirtyY1 = 0, dirtyX2 = gWidth, dirtyY2 = gHeight;
+    if (!tvComputeExactDirtyRect(&dirtyX1, &dirtyY1, &dirtyX2, &dirtyY2)) {
+        return;
+    }
+
 #if DEBUG
     CFAbsoluteTime __tv_tSwap0 = CFAbsoluteTimeGetCurrent();
 #endif
 
-    lockAllClientsBlocking();
+    static std::vector<rfbClientPtr> sLockedClients;
+    tvLockClientsSnapshot(sLockedClients);
     swapBuffers();
-    rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
-    unlockAllClientsBlocking();
+    gForceFullDirty = NO;
+    rfbMarkRectAsModified(gScreen, dirtyX1, dirtyY1, dirtyX2, dirtyY2);
+    tvUnlockClientsSnapshot(sLockedClients);
 
 #if DEBUG
     CFAbsoluteTime __tv_tEnd = CFAbsoluteTimeGetCurrent();
-    TVLogVerbose(@"frame summary rotQ=%d lock=%.3fms resize=%.3fms rotate=%.3fms scale/copy=%.3fms "
+    TVLogVerbose(@"frame summary rotQ=%d dirty=(%d,%d,%d,%d) lock=%.3fms resize=%.3fms rotate=%.3fms scale/copy=%.3fms "
                  @"publish/wait=%.3fms total=%.3fms",
-                 rotQ, __tv_msLock, __tv_msResize, __tv_msRotate, __tv_msScaleOrCopy,
-                 (__tv_tEnd - __tv_tSwap0) * 1000.0, (__tv_tEnd - __tv_tStart) * 1000.0);
+                 rotQ, dirtyX1, dirtyY1, dirtyX2, dirtyY2, __tv_msLock, __tv_msResize, __tv_msRotate,
+                 __tv_msScaleOrCopy, (__tv_tEnd - __tv_tSwap0) * 1000.0, (__tv_tEnd - __tv_tStart) * 1000.0);
 #endif
 }
 
@@ -1988,8 +2144,44 @@ NS_INLINE NSString *keysymToString(rfbKeySym ks) {
     return nil;
 }
 
+static os_unfair_lock gRepeatLock = OS_UNFAIR_LOCK_INIT;
+static dispatch_source_t gRepeatTimer = nil;
+static NSString *gRepeatKey = nil;
+static rfbClientPtr gRepeatClient = NULL;
+static uint64_t gRepeatGen = 0;
+
+static dispatch_queue_t tvKeyRepeatQueue(void) {
+    static dispatch_queue_t sQueue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL, QOS_CLASS_USER_INTERACTIVE, 0);
+        sQueue = dispatch_queue_create("com.82flex.trollvnc.keyrepeat", attr);
+    });
+    return sQueue;
+}
+
+static void tvCancelKeyRepeat(rfbClientPtr onlyForClient, BOOL sendKeyUp) {
+    os_unfair_lock_lock(&gRepeatLock);
+    if (onlyForClient && gRepeatClient != onlyForClient) {
+        os_unfair_lock_unlock(&gRepeatLock);
+        return;
+    }
+    if (gRepeatTimer) {
+        dispatch_source_cancel(gRepeatTimer);
+        gRepeatTimer = nil;
+    }
+    NSString *keyToRelease = gRepeatKey;
+    gRepeatKey = nil;
+    gRepeatClient = NULL;
+    gRepeatGen++;
+    if (sendKeyUp && keyToRelease) {
+        [[STHIDEventGenerator sharedGenerator] keyUp:keyToRelease];
+    }
+    os_unfair_lock_unlock(&gRepeatLock);
+}
+
 static void kbdAddEvent(rfbBool down, rfbKeySym keySym, rfbClientPtr cl) {
-    (void)cl;
     if (gViewOnly)
         return;
 
@@ -2062,47 +2254,66 @@ static void kbdAddEvent(rfbBool down, rfbKeySym keySym, rfbClientPtr cl) {
     if (!keyStr)
         return;
 
-    static dispatch_source_t gRepeatTimer = nil;
-    static NSString *gRepeatKey = nil;
-
     BOOL isRepeatable = (keySym == XK_BackSpace || keySym == XK_Delete ||
                          keySym == XK_Left || keySym == XK_Right ||
                          keySym == XK_Up || keySym == XK_Down);
 
     if (isRepeatable) {
         if (down) {
+            os_unfair_lock_lock(&gRepeatLock);
             if (gRepeatKey && [gRepeatKey isEqualToString:keyStr]) {
+                os_unfair_lock_unlock(&gRepeatLock);
                 return; // already repeating via timer
             }
             if (gRepeatTimer) {
                 dispatch_source_cancel(gRepeatTimer);
                 gRepeatTimer = nil;
             }
-            gRepeatKey = keyStr;
-            [gen keyDown:keyStr];
-
-            NSString *capturedKey = keyStr;
-            dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-                                                         dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
-            dispatch_source_set_timer(t,
-                                      dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)),
-                                      (uint64_t)(55 * NSEC_PER_MSEC),
-                                      (uint64_t)(10 * NSEC_PER_MSEC));
-            dispatch_source_set_event_handler(t, ^{
-                STHIDEventGenerator *g = [STHIDEventGenerator sharedGenerator];
-                [g keyUp:capturedKey];
-                [g keyDown:capturedKey];
-            });
-            gRepeatTimer = t;
-            dispatch_resume(t);
-            return;
-        } else {
-            if (gRepeatTimer && gRepeatKey && [gRepeatKey isEqualToString:keyStr]) {
-                dispatch_source_cancel(gRepeatTimer);
-                gRepeatTimer = nil;
+            if (gRepeatKey) {
+                [gen keyUp:gRepeatKey];
                 gRepeatKey = nil;
             }
+
+            NSString *capturedKey = [keyStr copy];
+            gRepeatKey = capturedKey;
+            gRepeatClient = cl;
+            uint64_t myGen = ++gRepeatGen;
+
+            [gen keyDown:capturedKey];
+
+            dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, tvKeyRepeatQueue());
+            if (t) {
+                dispatch_source_set_timer(t,
+                                          dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)),
+                                          (uint64_t)(55 * NSEC_PER_MSEC),
+                                          (uint64_t)(10 * NSEC_PER_MSEC));
+                dispatch_source_set_event_handler(t, ^{
+                    os_unfair_lock_lock(&gRepeatLock);
+                    if (gRepeatGen == myGen) {
+                        STHIDEventGenerator *g = [STHIDEventGenerator sharedGenerator];
+                        [g keyUp:capturedKey];
+                        [g keyDown:capturedKey];
+                    }
+                    os_unfair_lock_unlock(&gRepeatLock);
+                });
+                gRepeatTimer = t;
+                dispatch_resume(t);
+            }
+            os_unfair_lock_unlock(&gRepeatLock);
+            return;
+        } else {
+            os_unfair_lock_lock(&gRepeatLock);
+            if (gRepeatKey && [gRepeatKey isEqualToString:keyStr]) {
+                if (gRepeatTimer) {
+                    dispatch_source_cancel(gRepeatTimer);
+                    gRepeatTimer = nil;
+                }
+                gRepeatKey = nil;
+                gRepeatClient = NULL;
+                gRepeatGen++;
+            }
             [gen keyUp:keyStr];
+            os_unfair_lock_unlock(&gRepeatLock);
             return;
         }
     }
@@ -2118,9 +2329,8 @@ static void kbdReleaseAllKeys(rfbClientPtr cl) {
     if (gViewOnly)
         return;
 
-    // Ensure any repeat key is released cleanly
-    kbdAddEvent(0, XK_BackSpace, cl);
-    kbdAddEvent(0, XK_Delete, cl);
+    // Cleanly cancel any active repeatable key (Backspace, Delete, Left, Right, Up, Down)
+    tvCancelKeyRepeat(NULL, YES);
     STHIDEventGenerator *gen = [STHIDEventGenerator sharedGenerator];
     [gen releaseEveryKeys];
 }
@@ -2205,6 +2415,7 @@ typedef struct {
     double wheelAccumPx;               // accumulated scroll in pixels (+down, -up) for this client
     BOOL wheelFlushScheduled;          // whether a flush is pending for this client
     BOOL isRepeaterClient;             // whether this client is a repeater
+    uint8_t hasRequestedFramebuffer;   // 1 once this client has sent at least one FramebufferUpdateRequest
     char clientId8[CLIENT_ID_LEN + 1]; // cached 8-char client id (NUL-terminated)
 #if DEBUG
     uint64_t updateStartNs;
@@ -2623,8 +2834,10 @@ static void startBonjour(void) {
 static int gTvCtlListenFd = -1;
 static dispatch_source_t gTvCtlAcceptSource = NULL;
 
-// Number of connected clients
-static int gClientCount = 0;
+// Number of connected clients (total & video-requesting)
+static std::atomic<int> gClientCount(0);
+static std::atomic<int> gVideoClientCount(0);
+static std::atomic<uint64_t> gLastFrameRequestNs(0);
 
 // Subscribers for control change notifications (store as NSNumber wrapping fd)
 static NSMutableSet<NSNumber *> *gTvCtlSubscribers = nil;
@@ -2632,7 +2845,14 @@ static dispatch_source_t gTvCtlDebounceTimer = NULL; // debounce timer for chang
 
 // Global client states, populated via newClientHook/clientGoneHook.
 // Key: 8-char client id; Value: immutable snapshot dictionary.
-static NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *gClientStates = nil;
+static NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *tvClientStatesDict(void) {
+    static NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *sStates = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sStates = [[NSMutableDictionary alloc] init];
+    });
+    return sStates;
+}
 
 // Generate a stable-length 8-char id for a given socket fd (deterministic per fd).
 static NSString *tvGenerateClientId8(int fd) {
@@ -2904,13 +3124,11 @@ static void tvCtlScheduleBroadcastChanged(void) {
 static NSArray *tvSnapshotClients(void) {
     // Build JSON-safe snapshot
     NSMutableArray *arr = [NSMutableArray array];
-    if (!gClientStates)
-        return arr;
+    NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *states = tvClientStatesDict();
 
     NSDate *now = [NSDate date];
-    // No dedicated lock object earlier; guard with @synchronized on dictionary itself.
-    @synchronized(gClientStates) {
-        [gClientStates enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSDictionary *info, BOOL *stop) {
+    @synchronized(states) {
+        [states enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSDictionary *info, BOOL *stop) {
             (void)stop;
             NSString *cid = info[@"id"] ?: key;
             NSString *host = info[@"host"] ?: @"";
@@ -3055,7 +3273,7 @@ void tvCtlHandleConnection(int cfd, struct sockaddr_in caddr) {
     if (cmd.length == 0) {
         resp = [@"ERR Empty\n" dataUsingEncoding:NSUTF8StringEncoding];
     } else if ([cmd isEqualToString:@"count"]) {
-        NSString *s = [NSString stringWithFormat:@"%d\n", gClientCount];
+        NSString *s = [NSString stringWithFormat:@"%d\n", gClientCount.load(std::memory_order_relaxed)];
         resp = [s dataUsingEncoding:NSUTF8StringEncoding];
     } else if ([cmd isEqualToString:@"list"]) {
         resp = tvCtlTSVForList();
@@ -3102,8 +3320,9 @@ static void tvPublishUserSingleNotifs(void) {
         return;
 
     BulletinManager *mgr = [BulletinManager sharedManager];
+    int clientCount = gClientCount.load(std::memory_order_relaxed);
 
-    if (gClientCount == 0) {
+    if (clientCount == 0) {
         dispatch_async(dispatch_get_main_queue(), ^(void) {
             [mgr revokeSingleNotification];
         });
@@ -3111,18 +3330,18 @@ static void tvPublishUserSingleNotifs(void) {
     }
 
     NSDictionary *userInfo = @{
-        @"clientCount" : @(gClientCount),
+        @"clientCount" : @(clientCount),
     };
 
     NSString *localizedContentTmpl;
-    localizedContentTmpl = (gClientCount == 1) ? LocalizedString(@"There is %d active VNC client.", @"Localizable",
-                                                                 tvLocalizationBundle(), @"trollvncserver")
-                                               : LocalizedString(@"There are %d active VNC clients.", @"Localizable",
-                                                                 tvLocalizationBundle(), @"trollvncserver");
+    localizedContentTmpl = (clientCount == 1) ? LocalizedString(@"There is %d active VNC client.", @"Localizable",
+                                                                tvLocalizationBundle(), @"trollvncserver")
+                                              : LocalizedString(@"There are %d active VNC clients.", @"Localizable",
+                                                                tvLocalizationBundle(), @"trollvncserver");
 
-    NSString *localizedContent = [NSString stringWithFormat:localizedContentTmpl, gClientCount];
+    NSString *localizedContent = [NSString stringWithFormat:localizedContentTmpl, clientCount];
     dispatch_async(dispatch_get_main_queue(), ^(void) {
-        [mgr updateSingleBannerWithContent:localizedContent badgeCount:gClientCount userInfo:userInfo];
+        [mgr updateSingleBannerWithContent:localizedContent badgeCount:clientCount userInfo:userInfo];
     });
 }
 
@@ -3182,13 +3401,147 @@ static BOOL gIsClipboardStarted = NO;
 static BOOL gRestoreAssist = NO;
 #endif
 
+static BOOL tvAnyClientHasRequestedRegion(void) {
+    if (!gScreen)
+        return NO;
+    BOOL anyRequested = NO;
+    rfbClientIteratorPtr it = rfbGetClientIterator(gScreen);
+    rfbClientPtr cl;
+    while ((cl = rfbClientIteratorNext(it))) {
+        if (cl->state != rfbClientRec::RFB_NORMAL)
+            continue;
+#ifdef LIBVNCSERVER_HAVE_LIBPTHREAD
+        pthread_mutex_lock(&cl->updateMutex);
+#endif
+        BOOL hasReq = (cl->requestedRegion != NULL && !sraRgnEmpty(cl->requestedRegion));
+#ifdef LIBVNCSERVER_HAVE_LIBPTHREAD
+        pthread_mutex_unlock(&cl->updateMutex);
+#endif
+        if (hasReq) {
+            anyRequested = YES;
+            break;
+        }
+    }
+    rfbReleaseClientIterator(it);
+    return anyRequested;
+}
+
+static void tvUpdateCaptureStateForVideoClients(BOOL forceRefresh) {
+    void (^syncBlock)(void) = ^{
+        int videoClients = gVideoClientCount.load(std::memory_order_acquire);
+        if (videoClients > 0 && gFrameHandler) {
+            if (!gIsCaptureStarted) {
+                gIsCaptureStarted = YES;
+                gForceFullDirty = YES;
+                [[ScreenCapturer sharedCapturer] forceNextFrameUpdate];
+                [[ScreenCapturer sharedCapturer] startCaptureWithFrameHandler:gFrameHandler];
+                TVLog(@"Screen capture started (videoClients=%d, totalClients=%d).", videoClients,
+                      gClientCount.load(std::memory_order_relaxed));
+            } else if (forceRefresh) {
+                [[ScreenCapturer sharedCapturer] forceNextFrameUpdate];
+            }
+        } else if (videoClients <= 0 && gIsCaptureStarted) {
+            [[ScreenCapturer sharedCapturer] endCapture];
+            gIsCaptureStarted = NO;
+            tvReleaseCaptureScratchBuffersOnMainThread();
+            TVLog(@"No video clients remaining; screen capture stopped (totalClients=%d).",
+                  gClientCount.load(std::memory_order_relaxed));
+        }
+    };
+
+    if ([NSThread isMainThread]) {
+        syncBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), syncBlock);
+    }
+}
+
+static void tvUpdateClientLifecycleServices(void) {
+    void (^syncBlock)(void) = ^{
+        int activeClients = gClientCount.load(std::memory_order_acquire);
+        if (activeClients > 0) {
+            if (gClipboardEnabled && !gIsClipboardStarted) {
+                gIsClipboardStarted = YES;
+                [[ClipboardManager sharedManager] start];
+                TVLog(@"Clipboard listening started (clients=%d).", activeClients);
+            }
+#if !TARGET_OS_SIMULATOR
+            if (gAutoAssistEnabled && ![PSAssistiveTouchSettingsDetail isEnabled]) {
+                gRestoreAssist = YES;
+                [PSAssistiveTouchSettingsDetail setEnabled:YES];
+            }
+#endif
+            if (gKeepAliveSec > 0.0) {
+                [[STHIDEventGenerator sharedGenerator] setKeepAliveInterval:gKeepAliveSec];
+            }
+        } else {
+            if (gIsClipboardStarted) {
+                [[ClipboardManager sharedManager] stop];
+                gIsClipboardStarted = NO;
+                TVLog(@"No clients remaining; clipboard listening stopped.");
+            }
+#if !TARGET_OS_SIMULATOR
+            if (gRestoreAssist) {
+                gRestoreAssist = NO;
+                [PSAssistiveTouchSettingsDetail setEnabled:NO];
+            }
+#endif
+            [[STHIDEventGenerator sharedGenerator] setKeepAliveInterval:0];
+            TVLog(@"No clients remaining; KeepAlive stopped.");
+        }
+    };
+
+    if ([NSThread isMainThread]) {
+        syncBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), syncBlock);
+    }
+}
+
+static void tvClientFramebufferUpdateRequestHook(rfbClientPtr cl, rfbFramebufferUpdateRequestMsg *furMsg) {
+    TVClientState *st = tvGetClientState(cl);
+    if (!st)
+        return;
+
+    gLastFrameRequestNs.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_release);
+
+    BOOL firstRequest = (__atomic_exchange_n(&st->hasRequestedFramebuffer, 1, __ATOMIC_ACQ_REL) == 0);
+    BOOL nonIncremental = (furMsg != NULL && !furMsg->incremental);
+
+    if (firstRequest) {
+        int videoClients = gVideoClientCount.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (videoClients == 1) {
+            tvUpdateCaptureStateForVideoClients(YES);
+        } else if (nonIncremental) {
+            [[ScreenCapturer sharedCapturer] forceNextFrameUpdate];
+        }
+    } else if (nonIncremental) {
+        [[ScreenCapturer sharedCapturer] forceNextFrameUpdate];
+    }
+}
+
+static int tvDecrementAtomicFloorZero(std::atomic<int> &counter) {
+    int cur = counter.load(std::memory_order_acquire);
+    while (cur > 0) {
+        if (counter.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return cur - 1;
+        }
+    }
+    return 0;
+}
+
 static void clientGoneHook(rfbClientPtr cl) {
+    // Cancel any active hold-to-repeat timer owned by this disconnecting client
+    tvCancelKeyRepeat(cl, YES);
+
     // Free per-client state
     TVClientState *st = tvGetClientState(cl);
     BOOL isRepeaterClient = NO;
+    BOOL wasVideoClient = NO;
     NSString *removeKey = nil;
     if (st) {
         isRepeaterClient = st->isRepeaterClient;
+        wasVideoClient = (__atomic_load_n(&st->hasRequestedFramebuffer, __ATOMIC_ACQUIRE) != 0);
         if (st->clientId8[0] != '\0') {
             removeKey = [NSString stringWithUTF8String:st->clientId8];
         }
@@ -3199,43 +3552,35 @@ static void clientGoneHook(rfbClientPtr cl) {
     // Remove by cached id (fallback to fd-derived if unavailable)
     if (!removeKey)
         removeKey = tvGenerateClientId8(cl->sock);
-    if (removeKey && gClientStates) {
-        @synchronized(gClientStates) {
-            [gClientStates removeObjectForKey:removeKey];
+    if (removeKey) {
+        NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *states = tvClientStatesDict();
+        @synchronized(states) {
+            [states removeObjectForKey:removeKey];
         }
     }
 
-    // Decrement client count and stop capture if this was the last client.
-    if (gClientCount > 0)
-        gClientCount--;
+    if (wasVideoClient) {
+        int remainingVideo = tvDecrementAtomicFloorZero(gVideoClientCount);
+        if (remainingVideo == 0) {
+            tvUpdateCaptureStateForVideoClients(NO);
+        }
+    }
+
+    // Decrement client count and stop services if this was the last client.
+    int remainingClients = tvDecrementAtomicFloorZero(gClientCount);
 
     NSString *host = (cl && cl->host) ? [NSString stringWithUTF8String:cl->host] : @"";
-    TVLog(@"Client %@ disconnected, active clients=%d", host, gClientCount);
+    TVLog(@"Client %@ disconnected, active clients=%d (video=%d)", host, remainingClients,
+          gVideoClientCount.load(std::memory_order_relaxed));
 
-    if (gIsCaptureStarted && gClientCount == 0) {
-        [[ScreenCapturer sharedCapturer] endCapture];
-        gIsCaptureStarted = NO;
-        TVLog(@"No clients remaining; screen capture stopped.");
-    }
-
-    if (gIsClipboardStarted && gClientCount == 0) {
-        [[ClipboardManager sharedManager] stop];
-        gIsClipboardStarted = NO;
-        TVLog(@"No clients remaining; clipboard listening stopped.");
-    }
-
-#if !TARGET_OS_SIMULATOR
-    // AutoAssist: disable AssistiveTouch if we enabled it and no clients remain
-    if (gClientCount == 0 && gRestoreAssist) {
-        gRestoreAssist = NO;
-        [PSAssistiveTouchSettingsDetail setEnabled:NO];
-    }
-#endif
-
-    // KeepAlive: disable when no clients remain
-    if (gClientCount == 0) {
-        [[STHIDEventGenerator sharedGenerator] setKeepAliveInterval:0];
-        TVLog(@"No clients remaining; KeepAlive stopped.");
+    if (remainingClients == 0) {
+        // Ensure no held modifier or repeatable key remains stuck after final client disconnects
+        tvCancelKeyRepeat(NULL, YES);
+        if (!gViewOnly) {
+            [[STHIDEventGenerator sharedGenerator] releaseEveryKeys];
+        }
+        tvUpdateCaptureStateForVideoClients(NO);
+        tvUpdateClientLifecycleServices();
     }
 
     // Update TXT with possibly changed state (e.g., viewOnly unaffected, but keep consistent)
@@ -3258,8 +3603,18 @@ static void clientGoneHook(rfbClientPtr cl) {
 
 static enum rfbNewClientAction newClientHook(rfbClientPtr cl) {
     cl->clientGoneHook = clientGoneHook;
+    cl->clientFramebufferUpdateRequestHook = tvClientFramebufferUpdateRequestHook;
     if (!cl->viewOnly && gViewOnly)
         cl->viewOnly = TRUE;
+
+    // Low-latency socket flags for interactive USB/LAN input & clipboard
+    if (cl->sock >= 0) {
+        int one = 1;
+        setsockopt(cl->sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+        setsockopt(cl->sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    }
 
     // Allocate per-client state bag
     TVClientState *st = (TVClientState *)calloc(1, sizeof(TVClientState));
@@ -3267,12 +3622,13 @@ static enum rfbNewClientAction newClientHook(rfbClientPtr cl) {
         st->lastButtonMask = 0;
         st->wheelAccumPx = 0;
         st->wheelFlushScheduled = NO;
+        st->hasRequestedFramebuffer = 0;
         st->clientId8[0] = '\0';
         cl->clientData = st;
     }
 
-    gClientCount++;
-    TVLog(@"Client connected, active clients=%d", gClientCount);
+    int activeClients = gClientCount.fetch_add(1, std::memory_order_acq_rel) + 1;
+    TVLog(@"Client connected, active clients=%d (capture deferred until FramebufferUpdateRequest)", activeClients);
 
     // Add to global client states
     NSString *clientId = tvGenerateClientId8(cl->sock);
@@ -3294,9 +3650,10 @@ static enum rfbNewClientAction newClientHook(rfbClientPtr cl) {
         @"connectAt" : now,
     };
 
-    if (!gClientStates)
-        gClientStates = [[NSMutableDictionary alloc] init];
-    gClientStates[clientId] = entry;
+    NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *states = tvClientStatesDict();
+    @synchronized(states) {
+        states[clientId] = entry;
+    }
 
     // Update TXT (e.g., potential dynamic flags in future)
     refreshBonjourTXTRecord();
@@ -3310,32 +3667,9 @@ static enum rfbNewClientAction newClientHook(rfbClientPtr cl) {
     // Notify client connected
     tvPublishClientConnectedNotif(host);
 
-    if (!gIsCaptureStarted && gClientCount > 0 && gFrameHandler) {
-        // Start capture when entering non-zero client population.
-        gIsCaptureStarted = YES;
-        [[ScreenCapturer sharedCapturer] startCaptureWithFrameHandler:gFrameHandler];
-        TVLog(@"Screen capture started (clients=%d).", gClientCount);
-    }
-
-    if (gClipboardEnabled && !gIsClipboardStarted && gClientCount > 0) {
-        gIsClipboardStarted = YES;
-        [[ClipboardManager sharedManager] start];
-        TVLog(@"Clipboard listening started (clients=%d).", gClientCount);
-    }
-
-#if !TARGET_OS_SIMULATOR
-    // AutoAssist: enable AssistiveTouch if not already enabled
-    if (gClientCount > 0 && gAutoAssistEnabled && ![PSAssistiveTouchSettingsDetail isEnabled]) {
-        gRestoreAssist = YES;
-        [PSAssistiveTouchSettingsDetail setEnabled:YES];
-    }
-#endif
-
-    // KeepAlive: enable when at least one client is connected and interval > 0
-    if (gClientCount > 0 && gKeepAliveSec > 0.0) {
-        [[STHIDEventGenerator sharedGenerator] setKeepAliveInterval:gKeepAliveSec];
-        TVLog(@"KeepAlive started with interval (%.3f sec)", gKeepAliveSec);
-    }
+    // Start Clipboard / AutoAssist / KeepAlive immediately (works in AirPlay Hybrid input-only mode too),
+    // while keeping ScreenCapturer off until a client actually sends FramebufferUpdateRequest.
+    tvUpdateClientLifecycleServices();
 
     return RFB_CLIENT_ACCEPT;
 }
@@ -3404,7 +3738,8 @@ static void sendClipboardToClients(NSString *_Nullable text) {
         return;
     }
 
-    if (gClientCount <= 0) {
+    int clientCount = gClientCount.load(std::memory_order_relaxed);
+    if (clientCount <= 0) {
         TVLog(@"Clipboard: no connected clients; skipping send");
         return;
     }
@@ -3462,7 +3797,7 @@ static void sendClipboardToClients(NSString *_Nullable text) {
 
     if (utf8 || latin1) {
         TVLog(@"Clipboard: sending to clients (utf8Len=%d, latin1Len=%d, clients=%d)", utf8Len, latin1Len,
-              gClientCount);
+              clientCount);
     }
 
     if (utf8 && latin1) {
@@ -3573,6 +3908,22 @@ static void prepareScreenCapturer(void) {
         TVLog(@"Applying preferred FPS to ScreenCapturer: min=%d pref=%d max=%d", gFpsMin, gFpsPref, gFpsMax);
         [[ScreenCapturer sharedCapturer] setPreferredFrameRateWithMin:gFpsMin preferred:gFpsPref max:gFpsMax];
     }
+
+    // Demand-driven capture predicate:
+    // - Fast path (< 2s since last FramebufferUpdateRequest): capture unthrottled at full vsync rate.
+    // - Idle video client (> 2s without new request): check whether any client still has an active
+    //   requestedRegion (so static-screen waiters resume immediately while minimized/paused viewers cost 0 GPU/CPU).
+    [[ScreenCapturer sharedCapturer] setShouldCaptureHandler:^BOOL {
+        if (gVideoClientCount.load(std::memory_order_acquire) <= 0) {
+            return NO;
+        }
+        uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t lastReqNs = gLastFrameRequestNs.load(std::memory_order_acquire);
+        if (lastReqNs != 0 && nowNs >= lastReqNs && (nowNs - lastReqNs) < (2ULL * NSEC_PER_SEC)) {
+            return YES;
+        }
+        return tvAnyClientHasRequestedRegion();
+    }];
 
     gFrameHandler = ^(CMSampleBufferRef _Nonnull sampleBuffer) {
         handleFramebuffer(sampleBuffer);
@@ -3747,6 +4098,11 @@ static void setupRfbScreen(int argc, const char *argv[]) {
         // Do nothing; default ANY
     }
 
+    // Low-latency interactive defaults: ScreenCapturer is already vsync-paced, so LibVNCServer's
+    // default 5 ms update deferral adds dead latency on wired USB; eager input draining improves drag/typing.
+    gScreen->deferUpdateTime = 0;
+    gScreen->handleEventsEagerly = TRUE;
+
     // Event handlers
     gScreen->newClientHook = newClientHook;
 #if DEBUG
@@ -3786,12 +4142,13 @@ static rfbBool tvCheckPasswordByList(rfbClientPtr cl, const char *passwd, int le
 
     if (!updateKey)
         updateKey = tvGenerateClientId8(cl->sock);
-    if (updateKey && gClientStates) {
-        @synchronized(gClientStates) {
-            NSMutableDictionary *entry = [gClientStates[updateKey] mutableCopy];
+    if (updateKey) {
+        NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *states = tvClientStatesDict();
+        @synchronized(states) {
+            NSMutableDictionary *entry = [states[updateKey] mutableCopy];
             if (entry) {
                 entry[@"viewOnly"] = @(cl->viewOnly ? YES : NO);
-                gClientStates[updateKey] = [entry copy];
+                states[updateKey] = [entry copy];
             }
         }
     }

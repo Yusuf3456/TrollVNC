@@ -102,6 +102,13 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (void)forceNextFrameUpdate;
 
+/**
+ Optional predicate queried on the main thread before rendering a frame.
+ Returning NO skips display rendering and preserves the dirty frame counter so
+ the pending screen change is captured once demand resumes.
+ */
+- (void)setShouldCaptureHandler:(nullable BOOL (^)(void))shouldCaptureHandler;
+
 @end
 
 NS_ASSUME_NONNULL_END

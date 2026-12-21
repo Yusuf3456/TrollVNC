@@ -22,6 +22,7 @@
 #import <UIKit/UIKit.h>
 #import <mach/mach_time.h>
 #import <objc/runtime.h>
+#import <os/lock.h>
 
 #import "Control.h"
 #import "IOKitSPI.h"
@@ -139,6 +140,8 @@ NS_INLINE void _DTXCalcLinearPinchStartEndPoints(CGRect bounds, CGFloat pixelsSc
     NSUInteger _activePointCount;
     CGSize _physicalScreenSize;
     NSMutableSet<NSNumber *> *_activeKeyCodes;
+    os_unfair_lock _keyLock;
+    os_unfair_lock _touchLock;
     dispatch_queue_t _hidEventQueue;
     NSTimeInterval _keepAliveInterval;
     NSTimer *_keepAliveTimer;
@@ -178,6 +181,8 @@ NS_INLINE void _DTXCalcLinearPinchStartEndPoints(CGRect bounds, CGFloat pixelsSc
     for (NSUInteger i = 0; i < HIDMaxTouchCount; ++i)
         _activePoints[i].identifier = fingerIdentifiers[i];
     _activeKeyCodes = [[NSMutableSet alloc] init];
+    _keyLock = OS_UNFAIR_LOCK_INIT;
+    _touchLock = OS_UNFAIR_LOCK_INIT;
 
     // Default: keepAliveInterval disabled
     _keepAliveInterval = 0;
@@ -210,6 +215,7 @@ NS_INLINE void _DTXCalcLinearPinchStartEndPoints(CGRect bounds, CGFloat pixelsSc
                                                      selector:@selector(_keepAliveFired:)
                                                      userInfo:nil
                                                       repeats:YES];
+    _keepAliveTimer.tolerance = 5.0;
 }
 
 - (void)_keepAliveFired:(NSTimer *)timer {
@@ -246,11 +252,13 @@ NS_INLINE void _DTXCalcLinearPinchStartEndPoints(CGRect bounds, CGFloat pixelsSc
     if (page != kHIDPage_Telephony) {
         uint64_t keyCode = ((uint64_t)page << 32) | usage;
         NSNumber *nsKeyCode = @(keyCode);
+        os_unfair_lock_lock(&_keyLock);
         if (isKeyDown) {
             [_activeKeyCodes addObject:nsKeyCode];
         } else {
             [_activeKeyCodes removeObject:nsKeyCode];
         }
+        os_unfair_lock_unlock(&_keyLock);
     }
     [self __sendIOHIDKeyboardEvent:page usage:usage isKeyDown:isKeyDown];
 }
@@ -565,7 +573,9 @@ static void _sendHIDEvent(IOHIDEventRef eventRef, dispatch_queue_t queue) {
 
 - (void)_updateTouchPoints:(CGPoint *)points count:(NSUInteger)count {
     NSParameterAssert(count > 0);
+    count = MIN(count, HIDMaxTouchCount);
 
+    os_unfair_lock_lock(&_touchLock);
     HandEventType handEventType;
 
     // The hand event type is based on previous state.
@@ -587,6 +597,8 @@ static void _sendHIDEvent(IOHIDEventRef eventRef, dispatch_queue_t queue) {
     }
 
     IOHIDEventRef eventRef = [self _createIOHIDEventType:handEventType];
+    os_unfair_lock_unlock(&_touchLock);
+
     _sendHIDEvent(eventRef, _hidEventQueue);
     CFRelease(eventRef);
 }
@@ -596,6 +608,7 @@ static void _sendHIDEvent(IOHIDEventRef eventRef, dispatch_queue_t queue) {
 
     touchCount = MIN(touchCount, HIDMaxTouchCount);
 
+    os_unfair_lock_lock(&_touchLock);
     _activePointCount = touchCount;
 
     for (NSUInteger index = 0; index < touchCount; ++index) {
@@ -604,6 +617,8 @@ static void _sendHIDEvent(IOHIDEventRef eventRef, dispatch_queue_t queue) {
     }
 
     IOHIDEventRef eventRef = [self _createIOHIDEventType:HandEventTouched];
+    os_unfair_lock_unlock(&_touchLock);
+
     _sendHIDEvent(eventRef, _hidEventQueue);
     CFRelease(eventRef);
 }
@@ -639,6 +654,7 @@ static void _sendHIDEvent(IOHIDEventRef eventRef, dispatch_queue_t queue) {
 - (void)liftUpAtPoints:(CGPoint *)locations touchCount:(NSUInteger)touchCount {
     NSParameterAssert(touchCount > 0);
 
+    os_unfair_lock_lock(&_touchLock);
     touchCount = MIN(touchCount, HIDMaxTouchCount);
     touchCount = MIN(touchCount, _activePointCount);
 
@@ -649,10 +665,11 @@ static void _sendHIDEvent(IOHIDEventRef eventRef, dispatch_queue_t queue) {
     }
 
     IOHIDEventRef eventRef = [self _createIOHIDEventType:HandEventLifted];
+    _activePointCount = newPointCount;
+    os_unfair_lock_unlock(&_touchLock);
+
     _sendHIDEvent(eventRef, _hidEventQueue);
     CFRelease(eventRef);
-
-    _activePointCount = newPointCount;
 }
 
 - (void)_liftUp:(CGPoint)location touchCount:(NSUInteger)touchCount {
@@ -702,10 +719,13 @@ static void _sendHIDEvent(IOHIDEventRef eventRef, dispatch_queue_t queue) {
         elapsed = secondsSinceAbsoluteTime(startTime);
         CFTimeInterval interval = elapsed / seconds;
 
-        for (NSUInteger i = 0; i < touchCount; ++i) {
-            if (!eventIndex)
+        if (!eventIndex) {
+            os_unfair_lock_lock(&_touchLock);
+            for (NSUInteger i = 0; i < touchCount; ++i)
                 startLocations[i] = _activePoints[i].point;
-
+            os_unfair_lock_unlock(&_touchLock);
+        }
+        for (NSUInteger i = 0; i < touchCount; ++i) {
             nextLocations[i] = calculateNextLinearLocation(startLocations[i], newLocations[i], interval);
         }
         [self _updateTouchPoints:nextLocations count:touchCount];
@@ -735,10 +755,13 @@ static void _sendHIDEvent(IOHIDEventRef eventRef, dispatch_queue_t queue) {
         elapsed = secondsSinceAbsoluteTime(startTime);
         CFTimeInterval interval = elapsed / seconds;
 
-        for (NSUInteger i = 0; i < touchCount; ++i) {
-            if (!eventIndex)
+        if (!eventIndex) {
+            os_unfair_lock_lock(&_touchLock);
+            for (NSUInteger i = 0; i < touchCount; ++i)
                 startLocations[i] = _activePoints[i].point;
-
+            os_unfair_lock_unlock(&_touchLock);
+        }
+        for (NSUInteger i = 0; i < touchCount; ++i) {
             nextLocations[i] = calculateNextCurveLocation(startLocations[i], newLocations[i], interval);
         }
         [self _updateTouchPoints:nextLocations count:touchCount];
@@ -753,6 +776,7 @@ static void _sendHIDEvent(IOHIDEventRef eventRef, dispatch_queue_t queue) {
               azimuthAngle:(CGFloat)azimuthAngle
              altitudeAngle:(CGFloat)altitudeAngle
                   pressure:(CGFloat)pressure {
+    os_unfair_lock_lock(&_touchLock);
     _activePointCount = 1;
     _activePoints[0].point = location;
     _activePoints[0].isStylus = YES;
@@ -767,6 +791,8 @@ static void _sendHIDEvent(IOHIDEventRef eventRef, dispatch_queue_t queue) {
     _activePoints[0].altitudeAngle = M_PI_2 - altitudeAngle;
 
     IOHIDEventRef eventRef = [self _createIOHIDEventType:StylusEventTouched];
+    os_unfair_lock_unlock(&_touchLock);
+
     _sendHIDEvent(eventRef, _hidEventQueue);
     CFRelease(eventRef);
 }
@@ -783,6 +809,7 @@ static void _sendHIDEvent(IOHIDEventRef eventRef, dispatch_queue_t queue) {
               azimuthAngle:(CGFloat)azimuthAngle
              altitudeAngle:(CGFloat)altitudeAngle
                   pressure:(CGFloat)pressure {
+    os_unfair_lock_lock(&_touchLock);
     _activePointCount = 1;
     _activePoints[0].point = location;
     _activePoints[0].isStylus = YES;
@@ -793,6 +820,8 @@ static void _sendHIDEvent(IOHIDEventRef eventRef, dispatch_queue_t queue) {
     _activePoints[0].altitudeAngle = M_PI_2 - altitudeAngle;
 
     IOHIDEventRef eventRef = [self _createIOHIDEventType:StylusEventMoved];
+    os_unfair_lock_unlock(&_touchLock);
+
     _sendHIDEvent(eventRef, _hidEventQueue);
     CFRelease(eventRef);
 }
@@ -806,6 +835,7 @@ static void _sendHIDEvent(IOHIDEventRef eventRef, dispatch_queue_t queue) {
 }
 
 - (void)_stylusUpAtPoint:(CGPoint)location {
+    os_unfair_lock_lock(&_touchLock);
     _activePointCount = 1;
     _activePoints[0].point = location;
     _activePoints[0].isStylus = YES;
@@ -814,6 +844,8 @@ static void _sendHIDEvent(IOHIDEventRef eventRef, dispatch_queue_t queue) {
     _activePoints[0].altitudeAngle = 0;
 
     IOHIDEventRef eventRef = [self _createIOHIDEventType:StylusEventLifted];
+    os_unfair_lock_unlock(&_touchLock);
+
     _sendHIDEvent(eventRef, _hidEventQueue);
     CFRelease(eventRef);
 }
@@ -1001,17 +1033,27 @@ static inline bool shouldWrapWithShiftKeyEventForCharacter(NSString *key) {
 
 static inline uint32_t keyCodeForDOMFunctionKey(NSString *key) {
     // Compare the input string with the function-key names defined by the DOM
-    // spec (i.e. "F1",...,"F24"). If the input string is a function-key name, set
-    // its key code. On iOS the key codes for the first 12 function keys are
-    // disjoint from the key codes of the last 12 function keys.
-    for (int i = 1; i <= 12; ++i) {
-        if ([key isEqualToString:[NSString stringWithFormat:@"F%d", i]])
-            return kHIDUsage_KeyboardF1 + i - 1;
+    // spec (i.e. "F1",...,"F24") without temporary NSString allocations.
+    NSUInteger len = key.length;
+    if (len < 2 || len > 3)
+        return UINT32_MAX;
+    unichar c0 = [key characterAtIndex:0];
+    if (c0 != 'F' && c0 != 'f')
+        return UINT32_MAX;
+    unichar c1 = [key characterAtIndex:1];
+    if (c1 < '1' || c1 > '9')
+        return UINT32_MAX;
+    int num = (int)(c1 - '0');
+    if (len == 3) {
+        unichar c2 = [key characterAtIndex:2];
+        if (c2 < '0' || c2 > '9')
+            return UINT32_MAX;
+        num = num * 10 + (int)(c2 - '0');
     }
-    for (int i = 13; i <= 24; ++i) {
-        if ([key isEqualToString:[NSString stringWithFormat:@"F%d", i]])
-            return kHIDUsage_KeyboardF13 + i - 13;
-    }
+    if (num >= 1 && num <= 12)
+        return kHIDUsage_KeyboardF1 + (uint32_t)(num - 1);
+    if (num >= 13 && num <= 24)
+        return kHIDUsage_KeyboardF13 + (uint32_t)(num - 13);
     return UINT32_MAX;
 }
 
@@ -1103,82 +1145,76 @@ static inline uint32_t hidUsageCodeForCharacter(NSString *key) {
     if ((keyCode = keyCodeForDOMFunctionKey(key)) != UINT32_MAX)
         return keyCode;
 
-    key = [key uppercaseString];
+    static NSDictionary<NSString *, NSNumber *> *sNamedKeyUsageMap = nil;
+    static dispatch_once_t onceMap;
+    dispatch_once(&onceMap, ^{
+        sNamedKeyUsageMap = @{
+            @"CAPSLOCK" : @(kHIDUsage_KeyboardCapsLock),
+            @"CAPSLOCKKEY" : @(kHIDUsage_KeyboardCapsLock),
+            @"PAGEUP" : @(kHIDUsage_KeyboardPageUp),
+            @"PAGEDOWN" : @(kHIDUsage_KeyboardPageDown),
+            @"HOME" : @(kHIDUsage_KeyboardHome),
+            @"INSERT" : @(kHIDUsage_KeyboardInsert),
+            @"END" : @(kHIDUsage_KeyboardEnd),
+            @"ESCAPE" : @(kHIDUsage_KeyboardEscape),
+            @"RETURN" : @(kHIDUsage_KeyboardReturnOrEnter),
+            @"ENTER" : @(kHIDUsage_KeyboardReturnOrEnter),
+            @"LEFTARROW" : @(kHIDUsage_KeyboardLeftArrow),
+            @"RIGHTARROW" : @(kHIDUsage_KeyboardRightArrow),
+            @"UPARROW" : @(kHIDUsage_KeyboardUpArrow),
+            @"DOWNARROW" : @(kHIDUsage_KeyboardDownArrow),
+            @"DELETE" : @(kHIDUsage_KeyboardDeleteOrBackspace),
+            @"BACKSPACE" : @(kHIDUsage_KeyboardDeleteOrBackspace),
+            @"FORWARDDELETE" : @(kHIDUsage_KeyboardDeleteForward),
+            @"LEFTCOMMAND" : @(kHIDUsage_KeyboardLeftGUI),
+            @"METAKEY" : @(kHIDUsage_KeyboardLeftGUI),
+            @"COMMAND" : @(kHIDUsage_KeyboardLeftGUI),
+            @"RIGHTCOMMAND" : @(kHIDUsage_KeyboardRightGUI),
+            @"CLEAR" : @(kHIDUsage_KeypadNumLock),
+            @"NUMLOCK" : @(kHIDUsage_KeypadNumLock),
+            @"LEFTCONTROL" : @(kHIDUsage_KeyboardLeftControl),
+            @"CTRLKEY" : @(kHIDUsage_KeyboardLeftControl),
+            @"CTRL" : @(kHIDUsage_KeyboardLeftControl),
+            @"RIGHTCONTROL" : @(kHIDUsage_KeyboardRightControl),
+            @"LEFTSHIFT" : @(kHIDUsage_KeyboardLeftShift),
+            @"SHIFTKEY" : @(kHIDUsage_KeyboardLeftShift),
+            @"SHIFT" : @(kHIDUsage_KeyboardLeftShift),
+            @"RIGHTSHIFT" : @(kHIDUsage_KeyboardRightShift),
+            @"LEFTALT" : @(kHIDUsage_KeyboardLeftAlt),
+            @"ALTKEY" : @(kHIDUsage_KeyboardLeftAlt),
+            @"ALT" : @(kHIDUsage_KeyboardLeftAlt),
+            @"RIGHTALT" : @(kHIDUsage_KeyboardRightAlt),
+            @"NUMPADCOMMA" : @(kHIDUsage_KeypadComma),
+            @"COMMA" : @(kHIDUsage_KeypadComma),
+            @"TAB" : @(kHIDUsage_KeyboardTab),
+            @"SPACE" : @(kHIDUsage_KeyboardSpacebar),
+            @"HYPHEN" : @(kHIDUsage_KeyboardHyphen),
+            @"EQUAL" : @(kHIDUsage_KeyboardEqualSign),
+            @"EQUALSIGN" : @(kHIDUsage_KeyboardEqualSign),
+            @"BRACKETOPEN" : @(kHIDUsage_KeyboardOpenBracket),
+            @"OPENBRACKET" : @(kHIDUsage_KeyboardOpenBracket),
+            @"BRACKETCLOSE" : @(kHIDUsage_KeyboardCloseBracket),
+            @"CLOSEBRACKET" : @(kHIDUsage_KeyboardCloseBracket),
+            @"BACKSLASH" : @(kHIDUsage_KeyboardBackslash),
+            @"SEMICOLON" : @(kHIDUsage_KeyboardSemicolon),
+            @"QUOTATION" : @(kHIDUsage_KeyboardQuote),
+            @"QUOTE" : @(kHIDUsage_KeyboardQuote),
+            @"ACCENT" : @(kHIDUsage_KeyboardGraveAccentAndTilde),
+            @"TILDE" : @(kHIDUsage_KeyboardGraveAccentAndTilde),
+            @"DOT" : @(kHIDUsage_KeyboardPeriod),
+            @"PERIOD" : @(kHIDUsage_KeyboardPeriod),
+            @"SLASH" : @(kHIDUsage_KeyboardSlash),
+            @"PAUSE" : @(kHIDUsage_KeyboardPause),
+        };
+    });
 
-    if ([key isEqualToString:@"CAPSLOCK"] || [key isEqualToString:@"CAPSLOCKKEY"])
-        return kHIDUsage_KeyboardCapsLock;
-    if ([key isEqualToString:@"PAGEUP"])
-        return kHIDUsage_KeyboardPageUp;
-    if ([key isEqualToString:@"PAGEDOWN"])
-        return kHIDUsage_KeyboardPageDown;
-    if ([key isEqualToString:@"HOME"])
-        return kHIDUsage_KeyboardHome;
-    if ([key isEqualToString:@"INSERT"])
-        return kHIDUsage_KeyboardInsert;
-    if ([key isEqualToString:@"END"])
-        return kHIDUsage_KeyboardEnd;
-    if ([key isEqualToString:@"ESCAPE"])
-        return kHIDUsage_KeyboardEscape;
-    if ([key isEqualToString:@"RETURN"] || [key isEqualToString:@"ENTER"])
-        return kHIDUsage_KeyboardReturnOrEnter;
-    if ([key isEqualToString:@"LEFTARROW"])
-        return kHIDUsage_KeyboardLeftArrow;
-    if ([key isEqualToString:@"RIGHTARROW"])
-        return kHIDUsage_KeyboardRightArrow;
-    if ([key isEqualToString:@"UPARROW"])
-        return kHIDUsage_KeyboardUpArrow;
-    if ([key isEqualToString:@"DOWNARROW"])
-        return kHIDUsage_KeyboardDownArrow;
-    if ([key isEqualToString:@"DELETE"] || [key isEqualToString:@"BACKSPACE"])
-        return kHIDUsage_KeyboardDeleteOrBackspace;
-    if ([key isEqualToString:@"FORWARDDELETE"])
-        return kHIDUsage_KeyboardDeleteForward;
-    if ([key isEqualToString:@"LEFTCOMMAND"] || [key isEqualToString:@"METAKEY"] || [key isEqualToString:@"COMMAND"])
-        return kHIDUsage_KeyboardLeftGUI;
-    if ([key isEqualToString:@"RIGHTCOMMAND"])
-        return kHIDUsage_KeyboardRightGUI;
-    if ([key isEqualToString:@"CLEAR"] || [key isEqualToString:@"NUMLOCK"]) // Num Lock / Clear
-        return kHIDUsage_KeypadNumLock;
-    if ([key isEqualToString:@"LEFTCONTROL"] || [key isEqualToString:@"CTRLKEY"] || [key isEqualToString:@"CTRL"])
-        return kHIDUsage_KeyboardLeftControl;
-    if ([key isEqualToString:@"RIGHTCONTROL"])
-        return kHIDUsage_KeyboardRightControl;
-    if ([key isEqualToString:@"LEFTSHIFT"] || [key isEqualToString:@"SHIFTKEY"] || [key isEqualToString:@"SHIFT"])
-        return kHIDUsage_KeyboardLeftShift;
-    if ([key isEqualToString:@"RIGHTSHIFT"])
-        return kHIDUsage_KeyboardRightShift;
-    if ([key isEqualToString:@"LEFTALT"] || [key isEqualToString:@"ALTKEY"] || [key isEqualToString:@"ALT"])
-        return kHIDUsage_KeyboardLeftAlt;
-    if ([key isEqualToString:@"RIGHTALT"])
-        return kHIDUsage_KeyboardRightAlt;
-    if ([key isEqualToString:@"NUMPADCOMMA"] || [key isEqualToString:@"COMMA"])
-        return kHIDUsage_KeypadComma;
-    if ([key isEqualToString:@"TAB"])
-        return kHIDUsage_KeyboardTab;
-    if ([key isEqualToString:@"SPACE"])
-        return kHIDUsage_KeyboardSpacebar;
-    if ([key isEqualToString:@"HYPHEN"])
-        return kHIDUsage_KeyboardHyphen;
-    if ([key isEqualToString:@"EQUAL"] || [key isEqualToString:@"EQUALSIGN"])
-        return kHIDUsage_KeyboardEqualSign;
-    if ([key isEqualToString:@"BRACKETOPEN"] || [key isEqualToString:@"OPENBRACKET"])
-        return kHIDUsage_KeyboardOpenBracket;
-    if ([key isEqualToString:@"BRACKETCLOSE"] || [key isEqualToString:@"CLOSEBRACKET"])
-        return kHIDUsage_KeyboardCloseBracket;
-    if ([key isEqualToString:@"BACKSLASH"])
-        return kHIDUsage_KeyboardBackslash;
-    if ([key isEqualToString:@"SEMICOLON"])
-        return kHIDUsage_KeyboardSemicolon;
-    if ([key isEqualToString:@"QUOTATION"] || [key isEqualToString:@"QUOTE"])
-        return kHIDUsage_KeyboardQuote;
-    if ([key isEqualToString:@"ACCENT"] || [key isEqualToString:@"TILDE"])
-        return kHIDUsage_KeyboardGraveAccentAndTilde;
-    if ([key isEqualToString:@"DOT"] || [key isEqualToString:@"PERIOD"])
-        return kHIDUsage_KeyboardPeriod;
-    if ([key isEqualToString:@"SLASH"])
-        return kHIDUsage_KeyboardSlash;
-    if ([key isEqualToString:@"PAUSE"])
-        return kHIDUsage_KeyboardPause;
+    NSNumber *mapped = sNamedKeyUsageMap[key];
+    if (!mapped) {
+        mapped = sNamedKeyUsageMap[[key uppercaseString]];
+    }
+    if (mapped) {
+        return [mapped unsignedIntValue];
+    }
 
     // FIXME:
     // FORWARD/REWIND/FORWARD2/REWIND2/EJECT/PLAYPAUSE/SPOTLIGHT/BRIGHTUP/BRIGHTDOWN/SHOW_HIDE_KEYBOARD
@@ -1623,13 +1659,20 @@ static inline uint32_t hidUsageCodeForCharacter(NSString *key) {
 }
 
 - (void)releaseEveryKeys {
-    for (NSNumber *nsKeyCode in _activeKeyCodes) {
+    NSArray<NSNumber *> *keysSnapshot = nil;
+    os_unfair_lock_lock(&_keyLock);
+    if (_activeKeyCodes.count > 0) {
+        keysSnapshot = [_activeKeyCodes allObjects];
+        [_activeKeyCodes removeAllObjects];
+    }
+    os_unfair_lock_unlock(&_keyLock);
+
+    for (NSNumber *nsKeyCode in keysSnapshot) {
         uint64_t keyCode = [nsKeyCode unsignedLongLongValue];
-        uint32_t page = (keyCode >> 32);
-        uint32_t usage = (keyCode & 0xFFFFFFFF);
+        uint32_t page = (uint32_t)(keyCode >> 32);
+        uint32_t usage = (uint32_t)(keyCode & 0xFFFFFFFF);
         [self __sendIOHIDKeyboardEvent:page usage:usage isKeyDown:false];
     }
-    [_activeKeyCodes removeAllObjects];
 }
 
 - (void)hardwareLock {
